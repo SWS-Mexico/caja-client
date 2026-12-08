@@ -78,13 +78,15 @@ public function __invoke(Request $request)
         return CajaNotice::ok();            // aviso repetido
     }
 
-    match ($notice->type) {
-        'payment.paid' => $this->puedoEntregar($notice->payment)
-            ? $this->entregar($notice->payment)          // guarda caja_payment_id con índice único
-            : return CajaNotice::undeliverable('sin cupo'), // Caja reembolsa y avisa payment.refunded
-        'payment.expired', 'payment.failed', 'payment.canceled' => $this->liberarApartado($notice->payment),
-        default => null,
-    };
+    if ($notice->isPaid()) {
+        if (! $this->puedoEntregar($notice->payment)) {
+            return CajaNotice::undeliverable('sin cupo'); // Caja reembolsa y avisa payment.refunded
+        }
+
+        $this->entregar($notice->payment);           // guarda caja_payment_id con índice único
+    } elseif (in_array($notice->type, ['payment.expired', 'payment.failed', 'payment.canceled'], true)) {
+        $this->liberarApartado($notice->payment);
+    }
 
     return CajaNotice::ok();
 }
