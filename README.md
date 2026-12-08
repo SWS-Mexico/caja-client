@@ -1,0 +1,119 @@
+# sws/caja-client
+
+Cliente de **Caja**, el intermediario de pagos de SWS México. Crea y consulta pagos
+y verifica los avisos que Caja manda al sistema. Funciona en cualquier PHP 8.1+;
+en Laravel 10 a 12 se configura solo.
+
+## Instalación
+
+Mientras no tenga repositorio propio, se instala desde el repositorio de Caja con un
+repositorio `path` o `vcs` en `composer.json`, y luego:
+
+```bash
+composer require sws/caja-client
+```
+
+## Configuración (Laravel)
+
+```dotenv
+CAJA_URL=https://caja.swserver.link
+CAJA_SYSTEM=rememberme
+CAJA_SECRET=…                 # el que mostró caja:system:create
+CAJA_PREVIOUS_SECRET=         # solo durante un cambio de secreto
+CAJA_ALLOWED_IPS=             # IP del VPS de Caja; vacío = cualquiera (la firma se revisa siempre)
+CAJA_CALLBACK_PATH=           # solo si un proxy reescribe la ruta de los avisos
+```
+
+Para publicar el archivo de configuración: `php artisan vendor:publish --tag=caja-config`.
+
+## Cobrar
+
+Los montos van en **centavos**. Cada referencia es un intento de pago: si una
+llamada falla por red, repítela con la misma referencia y los mismos datos.
+
+```php
+use Sws\Caja\CajaClient;
+use Sws\Caja\Exceptions\{CajaUnavailable, ReferenceUsed, ValidationFailed};
+
+$payment = app(CajaClient::class)->createPayment([
+    'account'    => $cuentaId,               // cuenta en Caja
+    'provider'   => 'paypal',
+    'amount'     => 15000,                   // $150.00
+    'reference'  => "compra-{$compra->id}",
+    'return_url' => route('compras.show', $compra),
+    'metadata'   => ['user_id' => $user->id],
+]);
+
+return redirect()->away($payment->checkoutUrl);
+```
+
+| Excepción | Cuándo |
+|---|---|
+| `ValidationFailed` | 422; los errores por campo están en `$e->errors` |
+| `ReferenceUsed` | la referencia ya pagó, venció o falló: usa una nueva (`$e->payment` trae el estado) |
+| `ReferenceConflict` | la referencia ya se usó con otros datos |
+| `ReferenceInProgress` | otra solicitud está creando ese pago: reintenta |
+| `ProviderFailed` | el proveedor no pudo crear el checkout; el pago quedó `failed` |
+| `AuthenticationFailed` | firma, secreto, sistema o IP no aceptados |
+| `CajaUnavailable` | red o 5xx: se puede reintentar con la misma referencia |
+
+El `return_url` solo debe mostrar "procesando…": consulta `getPayment($id)` si
+quieres mostrar el estado, pero **entrega solo con el aviso**.
+
+## Recibir avisos
+
+```php
+// routes/web.php (excluye la ruta del CSRF) o routes/api.php
+Route::post('/caja/avisos', CajaAvisosController::class)->middleware('caja.notice');
+```
+
+```php
+use Sws\Caja\Laravel\CajaNotice;
+
+public function __invoke(Request $request)
+{
+    $notice = CajaNotice::from($request);   // ya verificado
+
+    if (Entrega::where('caja_payment_id', $notice->payment->id)->exists()) {
+        return CajaNotice::ok();            // aviso repetido
+    }
+
+    match ($notice->type) {
+        'payment.paid' => $this->puedoEntregar($notice->payment)
+            ? $this->entregar($notice->payment)          // guarda caja_payment_id con índice único
+            : return CajaNotice::undeliverable('sin cupo'), // Caja reembolsa y avisa payment.refunded
+        'payment.expired', 'payment.failed', 'payment.canceled' => $this->liberarApartado($notice->payment),
+        default => null,
+    };
+
+    return CajaNotice::ok();
+}
+```
+
+- Responde `2xx` en cuanto lo procesaste; Caja reintenta hasta 72 h si no.
+- Un aviso puede llegar más de una vez: usa `$notice->id` o `caja_payment_id` para
+  no procesarlo dos veces.
+- Los avisos de un pago llegan en orden.
+
+## Sin Laravel
+
+```php
+$client   = new Sws\Caja\CajaClient($url, $system, $secret);
+$verifier = new Sws\Caja\NoticeVerifier([$secret, $secretoAnterior]);
+
+$notice = $verifier->verify(
+    $_SERVER['HTTP_X_CAJA_SIGNATURE'] ?? null,
+    $_SERVER['HTTP_X_CAJA_TIMESTAMP'] ?? null,
+    '/caja/avisos',                       // ruta del callback_url registrado
+    file_get_contents('php://input'),
+);
+```
+
+## Pruebas
+
+```bash
+composer install && ./vendor/bin/phpunit
+```
+
+Las pruebas de contrato contra el servidor viven en Caja:
+`tests/Feature/ClientContractTest.php`.

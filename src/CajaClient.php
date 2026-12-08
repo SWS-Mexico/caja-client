@@ -1,0 +1,147 @@
+<?php
+
+namespace Sws\Caja;
+
+use GuzzleHttp\Client;
+use GuzzleHttp\ClientInterface;
+use GuzzleHttp\Exception\GuzzleException;
+use Psr\Http\Message\ResponseInterface;
+use Sws\Caja\Exceptions\AuthenticationFailed;
+use Sws\Caja\Exceptions\CajaException;
+use Sws\Caja\Exceptions\CajaUnavailable;
+use Sws\Caja\Exceptions\PaymentNotFound;
+use Sws\Caja\Exceptions\ProviderFailed;
+use Sws\Caja\Exceptions\ReferenceConflict;
+use Sws\Caja\Exceptions\ReferenceInProgress;
+use Sws\Caja\Exceptions\ReferenceUsed;
+use Sws\Caja\Exceptions\ValidationFailed;
+
+/**
+ * Cliente de la API de Caja. Firma cada solicitud con el secreto del sistema.
+ *
+ * Crear un pago es idempotente por referencia: si una llamada falla por red,
+ * se puede repetir con la misma referencia y los mismos datos sin cobrar doble.
+ */
+class CajaClient
+{
+    private ClientInterface $http;
+
+    public function __construct(
+        private string $baseUrl,
+        private string $system,
+        #[\SensitiveParameter] private string $secret,
+        ?ClientInterface $http = null,
+        float $timeout = 15.0,
+    ) {
+        $this->baseUrl = rtrim($baseUrl, '/');
+        $this->http = $http ?? new Client([
+            'timeout' => $timeout,
+            'connect_timeout' => 5,
+            'allow_redirects' => false,
+            'http_errors' => false,
+        ]);
+    }
+
+    /**
+     * Crea un pago y devuelve su checkout_url, a donde se manda al cliente.
+     *
+     * @param  array{
+     *     account: string,
+     *     provider: string,
+     *     amount: int,
+     *     reference: string,
+     *     return_url: string,
+     *     currency?: string,
+     *     expires_in?: int,
+     *     description?: string,
+     *     metadata?: array<string, scalar|null>,
+     * }  $data  amount en centavos; expires_in en minutos (30 a 1440)
+     */
+    public function createPayment(array $data): Payment
+    {
+        return Payment::fromArray($this->request('POST', '/payments', $data));
+    }
+
+    public function getPayment(string $id): Payment
+    {
+        return Payment::fromArray($this->request('GET', '/payments/'.rawurlencode($id)));
+    }
+
+    /**
+     * Comprueba que la firma, el secreto y la IP sean aceptados.
+     *
+     * @return string el slug del sistema, según Caja
+     */
+    public function ping(): string
+    {
+        return $this->request('GET', '/ping')['system'];
+    }
+
+    /**
+     * @param  array<string, mixed>|null  $json
+     * @return array<string, mixed>
+     */
+    private function request(string $method, string $endpoint, ?array $json = null): array
+    {
+        $url = $this->baseUrl.$endpoint;
+        $body = $json === null ? '' : json_encode($json, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
+        $timestamp = time();
+
+        try {
+            $response = $this->http->request($method, $url, [
+                'headers' => [
+                    Signature::HEADER_SYSTEM => $this->system,
+                    Signature::HEADER_TIMESTAMP => (string) $timestamp,
+                    Signature::HEADER_SIGNATURE => Signature::sign($this->secret, $timestamp, $method, Signature::pathOf($url), $body),
+                    'Accept' => 'application/json',
+                    'Content-Type' => 'application/json',
+                    'User-Agent' => 'sws-caja-client/1.0',
+                ],
+                'body' => $body,
+                'http_errors' => false,
+                'allow_redirects' => false,
+            ]);
+        } catch (GuzzleException $e) {
+            throw new CajaUnavailable('No se pudo conectar con Caja: '.$e->getMessage(), previous: $e);
+        }
+
+        $data = $this->decode($response);
+        $status = $response->getStatusCode();
+
+        if ($status >= 200 && $status < 300) {
+            return $data;
+        }
+
+        throw $this->exceptionFor($status, $data);
+    }
+
+    /** @return array<string, mixed> */
+    private function decode(ResponseInterface $response): array
+    {
+        $data = json_decode((string) $response->getBody(), true);
+
+        return is_array($data) ? $data : [];
+    }
+
+    /** @param array<string, mixed> $data */
+    private function exceptionFor(int $status, array $data): CajaException
+    {
+        $code = $data['error'] ?? null;
+        $message = $data['message'] ?? "Caja respondió {$status}.";
+        $payment = isset($data['payment']) ? Payment::fromArray($data['payment']) : null;
+
+        $class = match (true) {
+            $status === 401 => AuthenticationFailed::class,
+            $status === 404 => PaymentNotFound::class,
+            $status === 422 => ValidationFailed::class,
+            $status === 409 && $code === 'reference_conflict' => ReferenceConflict::class,
+            $status === 409 && $code === 'reference_used' => ReferenceUsed::class,
+            $status === 409 && $code === 'reference_in_progress' => ReferenceInProgress::class,
+            $status === 502 && $code === 'provider_error' => ProviderFailed::class,
+            $status >= 500 => CajaUnavailable::class,
+            default => CajaException::class,
+        };
+
+        return new $class($message, $status, $code, $payment, $data['errors'] ?? []);
+    }
+}

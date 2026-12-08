@@ -1,0 +1,152 @@
+<?php
+
+namespace Sws\Caja\Tests;
+
+use GuzzleHttp\Client;
+use GuzzleHttp\Exception\ConnectException;
+use GuzzleHttp\Handler\MockHandler;
+use GuzzleHttp\HandlerStack;
+use GuzzleHttp\Middleware;
+use GuzzleHttp\Psr7\Request;
+use GuzzleHttp\Psr7\Response;
+use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\TestCase;
+use Psr\Http\Message\RequestInterface;
+use Sws\Caja\CajaClient;
+use Sws\Caja\Exceptions\AuthenticationFailed;
+use Sws\Caja\Exceptions\CajaUnavailable;
+use Sws\Caja\Exceptions\PaymentNotFound;
+use Sws\Caja\Exceptions\ProviderFailed;
+use Sws\Caja\Exceptions\ReferenceConflict;
+use Sws\Caja\Exceptions\ReferenceInProgress;
+use Sws\Caja\Exceptions\ReferenceUsed;
+use Sws\Caja\Exceptions\ValidationFailed;
+use Sws\Caja\Signature;
+
+class CajaClientTest extends TestCase
+{
+    /** @var list<array{request: RequestInterface}> */
+    private array $history = [];
+
+    public static function payment(array $overrides = []): array
+    {
+        return [
+            'id' => '01JFPAGO', 'reference' => 'compra-1', 'account' => '01JFCUENTA', 'provider' => 'paypal',
+            'status' => 'pending', 'amount' => 15000, 'amount_refunded' => 0, 'currency' => 'MXN',
+            'description' => null, 'metadata' => ['user_id' => 42], 'checkout_url' => 'https://paypal.test/c/1',
+            'expires_at' => '2026-12-08T23:00:00+00:00', 'paid_at' => null,
+            'created_at' => '2026-12-08T22:00:00+00:00', 'updated_at' => '2026-12-08T22:00:00+00:00',
+            ...$overrides,
+        ];
+    }
+
+    private function client(Response|\Throwable ...$responses): CajaClient
+    {
+        $stack = HandlerStack::create(new MockHandler($responses));
+        $stack->push(Middleware::history($this->history));
+
+        return new CajaClient('https://caja.test/', 'rememberme', 'secreto', new Client(['handler' => $stack]));
+    }
+
+    private static function json(int $status, array $body): Response
+    {
+        return new Response($status, ['Content-Type' => 'application/json'], json_encode($body));
+    }
+
+    public function test_crea_un_pago_con_la_solicitud_firmada(): void
+    {
+        $payment = $this->client(self::json(201, self::payment()))->createPayment([
+            'account' => '01JFCUENTA', 'provider' => 'paypal', 'amount' => 15000,
+            'reference' => 'compra-1', 'return_url' => 'https://rm.test/compras/1',
+        ]);
+
+        $this->assertSame('01JFPAGO', $payment->id);
+        $this->assertSame('https://paypal.test/c/1', $payment->checkoutUrl);
+        $this->assertSame(15000, $payment->amount);
+        $this->assertTrue($payment->isPending());
+
+        /** @var Request $request */
+        $request = $this->history[0]['request'];
+        $this->assertSame('POST', $request->getMethod());
+        $this->assertSame('https://caja.test/payments', (string) $request->getUri());
+        $this->assertSame('rememberme', $request->getHeaderLine('X-Caja-System'));
+        $this->assertTrue(Signature::verify(
+            ['secreto'],
+            $request->getHeaderLine('X-Caja-Signature'),
+            $request->getHeaderLine('X-Caja-Timestamp'),
+            'POST', '/payments', (string) $request->getBody(),
+        ));
+        $this->assertSame('https://rm.test/compras/1', json_decode((string) $request->getBody(), true)['return_url']);
+    }
+
+    public function test_consulta_un_pago_y_ping(): void
+    {
+        $client = $this->client(self::json(200, self::payment(['status' => 'paid', 'paid_at' => '2026-12-08T22:10:00+00:00'])), self::json(200, ['system' => 'rememberme']));
+
+        $payment = $client->getPayment('01JFPAGO');
+        $this->assertTrue($payment->isPaid());
+        $this->assertNotNull($payment->paidAt);
+        $this->assertSame('rememberme', $client->ping());
+
+        $request = $this->history[0]['request'];
+        $this->assertTrue(Signature::verify(['secreto'], $request->getHeaderLine('X-Caja-Signature'), $request->getHeaderLine('X-Caja-Timestamp'), 'GET', '/payments/01JFPAGO', ''));
+    }
+
+    /** @return iterable<string, array{Response, class-string}> */
+    public static function errores(): iterable
+    {
+        yield '401' => [self::json(401, ['error' => 'invalid_signature']), AuthenticationFailed::class];
+        yield '404' => [self::json(404, ['error' => 'not_found']), PaymentNotFound::class];
+        yield '422' => [self::json(422, ['message' => 'x', 'errors' => ['amount' => ['mal']]]), ValidationFailed::class];
+        yield 'conflict' => [self::json(409, ['error' => 'reference_conflict', 'payment' => self::payment()]), ReferenceConflict::class];
+        yield 'used' => [self::json(409, ['error' => 'reference_used', 'payment' => self::payment(['status' => 'paid'])]), ReferenceUsed::class];
+        yield 'in progress' => [self::json(409, ['error' => 'reference_in_progress']), ReferenceInProgress::class];
+        yield 'provider' => [self::json(502, ['error' => 'provider_error', 'payment' => self::payment(['status' => 'failed'])]), ProviderFailed::class];
+        yield '503' => [new Response(503, [], 'Mantenimiento'), CajaUnavailable::class];
+    }
+
+    /** @dataProvider errores */
+    #[DataProvider('errores')]
+    public function test_cada_error_tiene_su_excepcion(Response $response, string $class): void
+    {
+        $this->expectException($class);
+
+        $this->client($response)->createPayment(['reference' => 'x']);
+    }
+
+    public function test_las_excepciones_traen_el_pago_y_los_errores(): void
+    {
+        try {
+            $this->client(self::json(409, ['error' => 'reference_used', 'message' => 'Usa otra', 'payment' => self::payment(['status' => 'paid'])]))
+                ->createPayment(['reference' => 'compra-1']);
+            $this->fail('Debió lanzar ReferenceUsed.');
+        } catch (ReferenceUsed $e) {
+            $this->assertSame('paid', $e->payment->status);
+            $this->assertSame('Usa otra', $e->getMessage());
+            $this->assertSame(409, $e->status);
+        }
+
+        try {
+            $this->client(self::json(422, ['errors' => ['amount' => ['El monto va en centavos.']]]))->createPayment([]);
+        } catch (ValidationFailed $e) {
+            $this->assertSame(['amount' => ['El monto va en centavos.']], $e->errors);
+        }
+    }
+
+    public function test_error_de_red_es_caja_no_disponible(): void
+    {
+        $this->expectException(CajaUnavailable::class);
+
+        $this->client(new ConnectException('timeout', new Request('GET', 'https://caja.test/ping')))->ping();
+    }
+
+    public function test_url_base_con_ruta(): void
+    {
+        $stack = HandlerStack::create(new MockHandler([self::json(200, ['system' => 'rememberme'])]));
+        $stack->push(Middleware::history($this->history));
+        (new CajaClient('https://sws.test/caja', 'rememberme', 'secreto', new Client(['handler' => $stack])))->ping();
+
+        $request = $this->history[0]['request'];
+        $this->assertTrue(Signature::verify(['secreto'], $request->getHeaderLine('X-Caja-Signature'), $request->getHeaderLine('X-Caja-Timestamp'), 'GET', '/caja/ping', ''));
+    }
+}
