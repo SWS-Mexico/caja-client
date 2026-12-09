@@ -1,6 +1,6 @@
 {
     "name": "sws/caja-client",
-    "description": "Cliente de Caja, el intermediario de pagos de SWS México: crear y consultar pagos y verificar avisos.",
+    "description": "Cliente de Caja, el intermediario de pagos de SWS México: crear y consultar pagos, reembolsar, administrar cuentas y verificar avisos.",
     "type": "library",
     "license": "proprietary",
     "require": {

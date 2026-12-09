@@ -6,9 +6,11 @@ use GuzzleHttp\Client;
 use GuzzleHttp\ClientInterface;
 use GuzzleHttp\Exception\GuzzleException;
 use Psr\Http\Message\ResponseInterface;
+use Sws\Caja\Exceptions\AccountNotFound;
 use Sws\Caja\Exceptions\AuthenticationFailed;
 use Sws\Caja\Exceptions\CajaException;
 use Sws\Caja\Exceptions\CajaUnavailable;
+use Sws\Caja\Exceptions\Forbidden;
 use Sws\Caja\Exceptions\NotRefundable;
 use Sws\Caja\Exceptions\PaymentNotFound;
 use Sws\Caja\Exceptions\ProviderFailed;
@@ -89,6 +91,63 @@ class CajaClient
     }
 
     /**
+     * Crea una cuenta. Si ya hay una con el mismo external_ref, Caja devuelve
+     * esa sin cambiarla: se puede repetir la llamada sin duplicar.
+     *
+     * Requiere que el sistema tenga permiso para administrar cuentas; si no,
+     * lanza Forbidden.
+     *
+     * @param  array{name: string, external_ref?: string, currencies?: list<string>}  $data
+     */
+    public function createAccount(array $data): Account
+    {
+        return Account::fromArray($this->request('POST', '/accounts', $data));
+    }
+
+    public function getAccount(string $id): Account
+    {
+        return Account::fromArray($this->request('GET', '/accounts/'.rawurlencode($id)));
+    }
+
+    /** La cuenta con ese external_ref (por ejemplo, el ID de la empresa), o null. */
+    public function findAccount(string $externalRef): ?Account
+    {
+        $data = $this->request('GET', '/accounts?external_ref='.rawurlencode($externalRef))['data'];
+
+        return $data === [] ? null : Account::fromArray($data[0]);
+    }
+
+    /** @return list<Account> */
+    public function listAccounts(): array
+    {
+        return array_map(Account::fromArray(...), $this->request('GET', '/accounts')['data']);
+    }
+
+    /**
+     * Cambia el nombre, el external_ref o las monedas, o desactiva la cuenta
+     * (is_active: false). Una cuenta desactivada no acepta pagos nuevos.
+     *
+     * @param  array{name?: string, external_ref?: string|null, currencies?: list<string>, is_active?: bool}  $data
+     */
+    public function updateAccount(string $id, array $data): Account
+    {
+        return Account::fromArray($this->request('PATCH', '/accounts/'.rawurlencode($id), $data));
+    }
+
+    /**
+     * Guarda o reemplaza las credenciales de un proveedor. Caja las comprueba
+     * con el proveedor antes de guardarlas (ValidationFailed si las rechaza)
+     * y, en PayPal, registra el webhook de la cuenta: basta con client_id,
+     * client_secret y mode. No guardes las credenciales en tu sistema.
+     *
+     * @param  array<string, string>  $credentials
+     */
+    public function setCredentials(string $accountId, string $provider, #[\SensitiveParameter] array $credentials): Account
+    {
+        return Account::fromArray($this->request('PUT', '/accounts/'.rawurlencode($accountId).'/credentials/'.rawurlencode($provider), $credentials));
+    }
+
+    /**
      * Comprueba que la firma, el secreto y la IP sean aceptados.
      *
      * @return string el slug del sistema, según Caja
@@ -116,7 +175,7 @@ class CajaClient
                     Signature::HEADER_SIGNATURE => Signature::sign($this->secret, $timestamp, $method, Signature::pathOf($url), $body),
                     'Accept' => 'application/json',
                     'Content-Type' => 'application/json',
-                    'User-Agent' => 'sws-caja-client/1.0',
+                    'User-Agent' => 'sws-caja-client/1.1',
                 ],
                 'body' => $body,
                 'http_errors' => false,
@@ -153,6 +212,8 @@ class CajaClient
 
         $class = match (true) {
             $status === 401 => AuthenticationFailed::class,
+            $status === 403 => Forbidden::class,
+            $status === 404 && $code === 'account_not_found' => AccountNotFound::class,
             $status === 404 => PaymentNotFound::class,
             $status === 422 => ValidationFailed::class,
             $status === 409 && $code === 'reference_conflict' => ReferenceConflict::class,

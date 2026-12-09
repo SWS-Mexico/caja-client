@@ -13,8 +13,10 @@ use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Psr\Http\Message\RequestInterface;
 use Sws\Caja\CajaClient;
+use Sws\Caja\Exceptions\AccountNotFound;
 use Sws\Caja\Exceptions\AuthenticationFailed;
 use Sws\Caja\Exceptions\CajaUnavailable;
+use Sws\Caja\Exceptions\Forbidden;
 use Sws\Caja\Exceptions\NotRefundable;
 use Sws\Caja\Exceptions\PaymentNotFound;
 use Sws\Caja\Exceptions\ProviderFailed;
@@ -98,7 +100,9 @@ class CajaClientTest extends TestCase
     public static function errores(): iterable
     {
         yield '401' => [self::json(401, ['error' => 'invalid_signature']), AuthenticationFailed::class];
+        yield '403' => [self::json(403, ['error' => 'forbidden']), Forbidden::class];
         yield '404' => [self::json(404, ['error' => 'not_found']), PaymentNotFound::class];
+        yield '404 cuenta' => [self::json(404, ['error' => 'account_not_found']), AccountNotFound::class];
         yield '422' => [self::json(422, ['message' => 'x', 'errors' => ['amount' => ['mal']]]), ValidationFailed::class];
         yield 'conflict' => [self::json(409, ['error' => 'reference_conflict', 'payment' => self::payment()]), ReferenceConflict::class];
         yield 'used' => [self::json(409, ['error' => 'reference_used', 'payment' => self::payment(['status' => 'paid'])]), ReferenceUsed::class];
@@ -185,5 +189,56 @@ class CajaClientTest extends TestCase
         $this->expectException(RefundInProgress::class);
 
         $this->client(self::json(409, ['error' => 'refund_in_progress', 'message' => 'En curso.']))->refund('01JFPAGO', 'r');
+    }
+
+    public static function account(array $overrides = []): array
+    {
+        return [
+            'id' => '01JFCUENTA', 'name' => 'Empresa 7', 'external_ref' => 'empresa-7', 'currencies' => ['MXN'],
+            'is_active' => true, 'providers' => [], 'created_at' => '2026-12-09T22:00:00+00:00', 'updated_at' => '2026-12-09T22:00:00+00:00',
+            ...$overrides,
+        ];
+    }
+
+    public function test_administra_cuentas_con_solicitudes_firmadas(): void
+    {
+        $withPayPal = self::account(['providers' => [['provider' => 'paypal', 'webhook_url' => 'https://caja.test/webhooks/paypal/01JFCUENTA', 'updated_at' => '2026-12-09T22:01:00+00:00']]]);
+        $client = $this->client(
+            self::json(201, self::account()),
+            self::json(200, ['data' => [self::account()]]),
+            self::json(200, ['data' => []]),
+            self::json(200, $withPayPal),
+            self::json(200, self::account(['is_active' => false])),
+            self::json(200, ['data' => [self::account(), self::account(['id' => '01JFOTRA'])]]),
+            self::json(200, $withPayPal),
+        );
+
+        $created = $client->createAccount(['name' => 'Empresa 7', 'external_ref' => 'empresa-7']);
+        $this->assertSame('empresa-7', $created->externalRef);
+        $this->assertSame([], $created->providers());
+
+        $this->assertSame('01JFCUENTA', $client->findAccount('empresa 7/ñ')->id);
+        $this->assertNull($client->findAccount('nadie'));
+
+        $account = $client->setCredentials('01JFCUENTA', 'paypal', ['client_id' => 'c', 'client_secret' => 's', 'mode' => 'live']);
+        $this->assertTrue($account->hasProvider('paypal'));
+        $this->assertSame('https://caja.test/webhooks/paypal/01JFCUENTA', $account->webhookUrls['paypal']);
+
+        $this->assertFalse($client->updateAccount('01JFCUENTA', ['is_active' => false])->isActive);
+        $this->assertCount(2, $client->listAccounts());
+        $this->assertSame(['paypal'], $client->getAccount('01JFCUENTA')->providers());
+
+        $requests = array_map(fn ($h) => $h['request'], $this->history);
+        $this->assertSame(
+            ['POST /accounts', 'GET /accounts?external_ref=empresa%207%2F%C3%B1', 'GET /accounts?external_ref=nadie', 'PUT /accounts/01JFCUENTA/credentials/paypal', 'PATCH /accounts/01JFCUENTA', 'GET /accounts', 'GET /accounts/01JFCUENTA'],
+            array_map(fn (RequestInterface $r) => $r->getMethod().' '.$r->getUri()->getPath().($r->getUri()->getQuery() ? '?'.$r->getUri()->getQuery() : ''), $requests),
+        );
+
+        foreach ($requests as $r) {
+            $path = $r->getUri()->getPath().($r->getUri()->getQuery() ? '?'.$r->getUri()->getQuery() : '');
+            $this->assertTrue(Signature::verify(['secreto'], $r->getHeaderLine('X-Caja-Signature'), $r->getHeaderLine('X-Caja-Timestamp'), $r->getMethod(), $path, (string) $r->getBody()));
+        }
+
+        $this->assertSame(['client_id' => 'c', 'client_secret' => 's', 'mode' => 'live'], json_decode((string) $requests[3]->getBody(), true));
     }
 }

@@ -89,6 +89,32 @@ La referencia es la llave del reembolso: si la llamada falla (`ProviderFailed`,
 `RefundInProgress`, `CajaUnavailable`), repítela con la **misma** referencia.
 `NotRefundable` significa que el pago no está cobrado o ya se reembolsó completo.
 
+## Administrar cuentas
+
+Solo si Caja le dio a tu sistema permiso para administrar cuentas (si no, `Forbidden`).
+
+```php
+$caja = app(CajaClient::class);
+
+// Idempotente por external_ref: si ya existe, devuelve esa cuenta.
+$cuenta = $caja->createAccount(['name' => $empresa->nombre, 'external_ref' => (string) $empresa->id]);
+$empresa->update(['caja_account_id' => $cuenta->id]);
+
+// Caja las comprueba con PayPal y registra el webhook. No las guardes en tu sistema.
+$cuenta = $caja->setCredentials($cuenta->id, 'paypal', [
+    'client_id' => $request->client_id,
+    'client_secret' => $request->client_secret,
+    'mode' => 'live',
+]);
+$cuenta->providers();          // ['paypal']
+
+$caja->findAccount('7');       // por external_ref, o null
+$caja->updateAccount($cuenta->id, ['is_active' => false]);
+```
+
+Si PayPal rechaza las credenciales, `setCredentials` lanza `ValidationFailed`
+con el motivo en `$e->errors['credentials']`.
+
 ## Recibir avisos
 
 ```php
