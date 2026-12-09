@@ -10,12 +10,23 @@ Este README solo muestra cómo hacerlo con el paquete.
 
 ## Instalación
 
-Mientras no tenga repositorio propio, se instala desde el repositorio de Caja con un
-repositorio `path` o `vcs` en `composer.json`, y luego:
+El paquete es público en [`SWS-Mexico/caja-client`](https://github.com/SWS-Mexico/caja-client),
+pero no está en Packagist. Agrega el repositorio a `composer.json`:
+
+```json
+"repositories": [
+    { "name": "caja-client", "type": "vcs", "url": "https://github.com/SWS-Mexico/caja-client" }
+]
+```
+
+y luego:
 
 ```bash
 composer require sws/caja-client
 ```
+
+No hace falta llave SSH ni token: el paquete no guarda nada secreto. La seguridad
+está en el secreto de cada sistema, que va en su `.env`.
 
 ## Configuración (Laravel)
 
