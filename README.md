@@ -60,6 +60,20 @@ return redirect()->away($payment->checkoutUrl);
 El `return_url` solo debe mostrar "procesando…": consulta `getPayment($id)` si
 quieres mostrar el estado, pero **entrega solo con el aviso**.
 
+## Reembolsar
+
+```php
+use Sws\Caja\Exceptions\{NotRefundable, ProviderFailed, RefundInProgress};
+
+// Parcial, en centavos; sin monto, reembolsa todo lo que falte.
+$refund = app(CajaClient::class)->refund($pagoId, "cancelacion-{$reserva->id}", 5000, 'Cancelación');
+$refund->payment->amountRefunded; // 5000
+```
+
+La referencia es la llave del reembolso: si la llamada falla (`ProviderFailed`,
+`RefundInProgress`, `CajaUnavailable`), repítela con la **misma** referencia.
+`NotRefundable` significa que el pago no está cobrado o ya se reembolsó completo.
+
 ## Recibir avisos
 
 ```php

@@ -15,11 +15,13 @@ use Psr\Http\Message\RequestInterface;
 use Sws\Caja\CajaClient;
 use Sws\Caja\Exceptions\AuthenticationFailed;
 use Sws\Caja\Exceptions\CajaUnavailable;
+use Sws\Caja\Exceptions\NotRefundable;
 use Sws\Caja\Exceptions\PaymentNotFound;
 use Sws\Caja\Exceptions\ProviderFailed;
 use Sws\Caja\Exceptions\ReferenceConflict;
 use Sws\Caja\Exceptions\ReferenceInProgress;
 use Sws\Caja\Exceptions\ReferenceUsed;
+use Sws\Caja\Exceptions\RefundInProgress;
 use Sws\Caja\Exceptions\ValidationFailed;
 use Sws\Caja\Signature;
 
@@ -148,5 +150,40 @@ class CajaClientTest extends TestCase
 
         $request = $this->history[0]['request'];
         $this->assertTrue(Signature::verify(['secreto'], $request->getHeaderLine('X-Caja-Signature'), $request->getHeaderLine('X-Caja-Timestamp'), 'GET', '/caja/ping', ''));
+    }
+
+    public function test_pide_un_reembolso_parcial(): void
+    {
+        $refund = $this->client(self::json(201, [
+            'id' => '01JFREEMBOLSO', 'reference' => 'cancelacion-7', 'amount' => 5000, 'status' => 'completed',
+            'reason' => null, 'created_at' => '2026-12-09T10:00:00+00:00',
+            'payment' => self::payment(['status' => 'refunded', 'amount_refunded' => 5000, 'checkout_url' => null]),
+        ]))->refund('01JFPAGO', 'cancelacion-7', 5000);
+
+        $this->assertSame(5000, $refund->amount);
+        $this->assertSame(5000, $refund->payment->amountRefunded);
+
+        /** @var Request $request */
+        $request = $this->history[0]['request'];
+        $this->assertSame('/payments/01JFPAGO/refunds', $request->getUri()->getPath());
+        $this->assertSame(['reference' => 'cancelacion-7', 'amount' => 5000], json_decode((string) $request->getBody(), true));
+    }
+
+    public function test_reembolso_total_no_manda_monto(): void
+    {
+        $this->expectException(NotRefundable::class);
+
+        try {
+            $this->client(self::json(409, ['error' => 'not_refundable', 'message' => 'Ya se reembolsó.']))->refund('01JFPAGO', 'r');
+        } finally {
+            $this->assertSame(['reference' => 'r'], json_decode((string) $this->history[0]['request']->getBody(), true));
+        }
+    }
+
+    public function test_reembolso_en_curso(): void
+    {
+        $this->expectException(RefundInProgress::class);
+
+        $this->client(self::json(409, ['error' => 'refund_in_progress', 'message' => 'En curso.']))->refund('01JFPAGO', 'r');
     }
 }

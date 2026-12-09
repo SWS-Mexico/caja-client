@@ -9,11 +9,13 @@ use Psr\Http\Message\ResponseInterface;
 use Sws\Caja\Exceptions\AuthenticationFailed;
 use Sws\Caja\Exceptions\CajaException;
 use Sws\Caja\Exceptions\CajaUnavailable;
+use Sws\Caja\Exceptions\NotRefundable;
 use Sws\Caja\Exceptions\PaymentNotFound;
 use Sws\Caja\Exceptions\ProviderFailed;
 use Sws\Caja\Exceptions\ReferenceConflict;
 use Sws\Caja\Exceptions\ReferenceInProgress;
 use Sws\Caja\Exceptions\ReferenceUsed;
+use Sws\Caja\Exceptions\RefundInProgress;
 use Sws\Caja\Exceptions\ValidationFailed;
 
 /**
@@ -65,6 +67,25 @@ class CajaClient
     public function getPayment(string $id): Payment
     {
         return Payment::fromArray($this->request('GET', '/payments/'.rawurlencode($id)));
+    }
+
+    /**
+     * Reembolsa un pago cobrado, total (sin monto) o parcialmente.
+     *
+     * La referencia es la llave de idempotencia del reembolso: si la llamada
+     * falla (red, ProviderFailed, RefundInProgress), repítela con la misma
+     * referencia y Caja no reembolsará dos veces. Usa una referencia nueva
+     * para cada reembolso distinto, por ejemplo "cancelacion-{id}".
+     *
+     * @param  int|null  $amount  en centavos; null = todo lo que falte por reembolsar
+     *
+     * @throws NotRefundable si el pago no está cobrado o ya se reembolsó completo
+     */
+    public function refund(string $paymentId, string $reference, ?int $amount = null, ?string $reason = null): Refund
+    {
+        $body = array_filter(['reference' => $reference, 'amount' => $amount, 'reason' => $reason], fn ($v) => $v !== null);
+
+        return Refund::fromArray($this->request('POST', '/payments/'.rawurlencode($paymentId).'/refunds', $body));
     }
 
     /**
@@ -137,6 +158,8 @@ class CajaClient
             $status === 409 && $code === 'reference_conflict' => ReferenceConflict::class,
             $status === 409 && $code === 'reference_used' => ReferenceUsed::class,
             $status === 409 && $code === 'reference_in_progress' => ReferenceInProgress::class,
+            $status === 409 && $code === 'refund_in_progress' => RefundInProgress::class,
+            $status === 409 && $code === 'not_refundable' => NotRefundable::class,
             $status === 502 && $code === 'provider_error' => ProviderFailed::class,
             $status >= 500 => CajaUnavailable::class,
             default => CajaException::class,
