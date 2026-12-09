@@ -12,7 +12,7 @@
         "phpunit/phpunit": "^10.5 || ^11.0"
     },
     "suggest": {
-        "laravel/framework": "Para la configuración automática y el middleware VerifyCajaNotice (Laravel 10 a 12)."
+        "laravel/framework": "Para la configuración automática y el middleware VerifyCajaNotice (Laravel 10 o posterior)."
     },
     "autoload": {
         "psr-4": {

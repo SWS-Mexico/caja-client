@@ -2,7 +2,7 @@
 
 Cliente de **Caja**, el intermediario de pagos de SWS México. Crea y consulta pagos
 y verifica los avisos que Caja manda al sistema. Funciona en cualquier PHP 8.1+;
-en Laravel 10 a 12 se configura solo.
+en Laravel 10 o posterior se configura solo.
 
 Lee también la **guía de integración** (`docs/integracion.md` en el repositorio de
 Caja): explica el flujo, los estados y qué hacer con cada aviso y cada error.
